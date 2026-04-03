@@ -70,6 +70,17 @@ class DaqConfig:
     fixed_length: int = 0
     """定长采集点数（每通道）。0 表示连续采集"""
 
+    pre_trigger_samples: int = 0
+    """预采集点数：触发发生前额外保留的采样点数。0 表示关闭。仅外触发模式有效"""
+
+    rtc_sync: bool = False
+    """是否在连接时将采集卡 RTC 时钟同步到本机系统时间"""
+
+    timestamp_in_data: bool = False
+    """是否开启时间戳功能。开启后硬件会在数据流中插入时间戳，驱动会自动过滤
+    这些时间戳并保存第一个时间戳值，通过 get_stream_timestamp() 获取。
+    数据数组仍然只包含纯通道电压值，shape 不变"""
+
     frame_size: int = 1024
     """每次 read_frame() 返回的采样点数（每通道）。
     算法侧通过此参数控制每帧数据量，例如：

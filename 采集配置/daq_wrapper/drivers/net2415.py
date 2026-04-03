@@ -184,6 +184,7 @@ class Net2415Driver(BaseDaqDriver):
         self._n_channels = 0
         self._connected = False
         self._streaming = False
+        self._stream_timestamp: Optional[float] = None  # 保存数据流起始时间戳
 
     # ── 连接 ─────────────────────────────────────────────────────────────────────
 
@@ -249,7 +250,11 @@ class Net2415Driver(BaseDaqDriver):
         # 7. 写 AD 配置
         self._apply_ad_config(config)
 
-        # 8. 启动采集
+        # 8. RTC 同步（可选）
+        if config.rtc_sync:
+            self._sync_rtc()
+
+        # 9. 启动采集
         self.start()
 
     def disconnect(self) -> None:
@@ -270,6 +275,8 @@ class Net2415Driver(BaseDaqDriver):
         self._dll.ePut(self._handle, 203, 0, 0, 0)
         _check(self._dll.ePut(self._handle, 202, 0, 0, 0), "启动 AD 流")
         self._streaming = True
+        # 重置时间戳，因为新的数据流会有新的时间戳
+        self._stream_timestamp = None
 
     def stop(self) -> None:
         if self._dll and self._streaming:
@@ -282,8 +289,11 @@ class Net2415Driver(BaseDaqDriver):
         """
         阻塞读取 n_samples 个采样点（每通道）。
         返回 shape=(n_samples, n_channels)，单位 V。
+
+        如果开启了 timestamp_in_data，会自动过滤掉数据流中的所有时间戳。
         """
         assert self._config is not None
+
         ch = self._n_channels
         total_needed = n_samples * ch
 
@@ -305,9 +315,8 @@ class Net2415Driver(BaseDaqDriver):
                 time.sleep(0.001)
                 continue
 
-            # 限制单次读取量，对齐到通道数
-            want = min(int(avail.value), total_needed - collected)
-            want = (want // ch) * ch
+            # 限制单次读取量
+            want = min(int(avail.value), total_needed - collected + 100)  # 多读一些以防有时间戳
             if want == 0:
                 time.sleep(0.001)
                 continue
@@ -320,11 +329,40 @@ class Net2415Driver(BaseDaqDriver):
                 continue
             _check(ret, "读取 AD 数据")
 
-            buf_list.append(np.ctypeslib.as_array(raw).copy())
-            collected += want
+            # 转换为 numpy 数组
+            data = np.ctypeslib.as_array(raw)[:read_len.value].copy()
 
+            # 如果开启了时间戳功能，需要过滤掉时间戳
+            if self._config.timestamp_in_data:
+                # 时间戳的特征：值 > 1e9（Unix 时间戳）
+                # 通道数据的特征：值在 ±10V 范围内
+                mask = data < 1e9  # 保留非时间戳的数据
+                data = data[mask]
+
+                # 保存第一个时间戳（如果还没保存）
+                if self._stream_timestamp is None:
+                    timestamps = raw[:read_len.value]
+                    for i in range(read_len.value):
+                        if timestamps[i] > 1e9:
+                            self._stream_timestamp = timestamps[i]
+                            break
+
+            buf_list.append(data)
+            collected += len(data)
+
+        # 合并所有数据并截取所需长度
         flat = np.concatenate(buf_list)[:total_needed]
         return flat.reshape(n_samples, ch)
+
+    def get_stream_timestamp(self) -> Optional[float]:
+        """
+        获取当前数据流的起始时间戳（Unix 时间戳，秒）。
+
+        Returns:
+            float: 时间戳值（如果开启了 timestamp_in_data 且已读取过数据）
+            None: 如果未开启时间戳功能或尚未读取数据
+        """
+        return self._stream_timestamp
 
     # ── 设备信息 ─────────────────────────────────────────────────────────────────
 
@@ -398,11 +436,27 @@ class Net2415Driver(BaseDaqDriver):
         # 定长采集
         put(4003, float(cfg.fixed_length))
 
+        # 预采集点数（仅外触发模式有效，0 = 关闭）
+        put(4006, float(cfg.pre_trigger_samples))
+
+        # 时间戳随 AD 数据返回（IOType=211, Value: 0=不使用, 1=使用）
+        v_ts = c_double(1.0 if cfg.timestamp_in_data else 0.0)
+        _check(dll.ePut(h, 211, 0, byref(v_ts), 0), "配置时间戳")
+
         # 校准
         put(4200, 1.0 if cfg.use_calibration else 0.0)
 
         # 通信超时
         put(21, float(cfg.timeout_ms))
+
+    def _sync_rtc(self) -> None:
+        """将采集卡 RTC 同步到本机 UTC 时间"""
+        import time as _time
+        ts = _time.time()
+        secs = int(ts)
+        nsecs = int((ts - secs) * 1e9)
+        buf = (c_double * 2)(float(secs), float(nsecs))
+        _check(self._dll.ePut(self._handle, 300, 1, buf, 0), "RTC 时间同步")
 
     def _reconnect_tcp(self) -> None:
         """TCP 异常时重建连接并重启采集"""

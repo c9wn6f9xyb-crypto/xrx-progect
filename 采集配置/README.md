@@ -73,23 +73,48 @@ with DaqManager(config) as daq:
 
 ## DaqConfig 全部配置项
 
+### 基础配置
+
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
 | `driver` | `"net2415"` | 驱动标识，新增厂家时改这里 |
-| `dll_path` | `""` | DLL / .so 路径 |
+| `dll_path` | `""` | DLL / .so 路径，留空自动选择 |
 | `local_ip` | `""` | 本机网卡 IP，留空自动检测 |
 | `device_ip` | `""` | 采集卡 IP，留空自动连第一台 |
+
+### 采集参数
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
 | `channels` | `[0,1,2,3]` | 激活的通道号列表 |
 | `sample_rate` | `10000.0` | 采样率（Hz），自动换算为硬件参数 |
 | `frame_size` | `1024` | `read_frame()` 每次返回的点数 |
+
+### 信号调理
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
 | `coupling` | `"DC"` | 耦合：`"DC"` / `"AC"` |
 | `gain_range` | `"BIP10V"` | 量程：`"BIP10V"` / `"BIP5V"` / `"BIP2V"` / `"BIP1V"` |
 | `constant_current` | `False` | 是否开启 IEPE 恒流源 |
+
+### 触发与时钟
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
 | `trigger` | `"SOFTWARE"` | 触发：`"SOFTWARE"` / `"RISING"` / `"FALLING"` / `"BOTH"` |
 | `clock` | `"INTERNAL"` | 时钟源：`"INTERNAL"` / `"EXTERNAL"` |
+| `pre_trigger_samples` | `0` | 预采集点数，触发前保留的点数，仅外触发模式有效 |
+
+### 高级参数
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
 | `timeout_ms` | `5000` | 通信超时（ms） |
 | `use_calibration` | `False` | 是否使用出厂校准 |
 | `fixed_length` | `0` | 定长采集点数，`0` = 连续采集 |
+| `rtc_sync` | `False` | 是否在连接时同步采集卡时钟到本机时间 |
+| `timestamp_in_data` | `False` | 是否在数据流中附带时间戳 |
 
 ---
 
@@ -158,6 +183,104 @@ data[0, :]   → 第 1 个采样时刻所有通道的值
 ```
 
 通道顺序与 `config.channels` 列表顺序一致。
+
+---
+
+## 时间戳功能
+
+开启 `timestamp_in_data=True` 后，可以获取数据流的起始时间戳。
+
+### 硬件行为
+
+NET2415 硬件在开启时间戳功能后，会在数据流中周期性插入时间戳值（约每 1024 个数据点插入一次）。
+
+**原始数据流格式：**
+- 单通道：`[timestamp, CH0, CH0, CH0, ...]`
+- 双通道：`[timestamp, CH0, CH1, CH0, CH1, ...]`（通道数据交替排列）
+- 四通道：`[timestamp, CH0, CH1, CH2, CH3, CH0, CH1, CH2, CH3, ...]`
+
+驱动会自动过滤掉这些时间戳，将交替的通道数据重新排列为标准的 `(n_samples, n_channels)` 格式，确保返回的数据数组只包含纯通道电压值。
+
+### 使用方式
+
+```python
+config = DaqConfig(
+    timestamp_in_data=True,  # 开启时间戳
+    channels=[0, 1],
+    sample_rate=100000,
+)
+
+with DaqManager(config) as daq:
+    # 读取数据
+    frame = daq.read_frame()  # shape=(n_samples, 2)，纯通道数据
+
+    # 获取数据流起始时间戳
+    timestamp = daq.get_stream_timestamp()  # Unix 时间戳（秒）
+
+    if timestamp:
+        print(f"数据采集起始时间: {timestamp}")
+
+        # 计算每个采样点的时间
+        sample_rate = config.sample_rate
+        for i in range(len(frame)):
+            sample_time = timestamp + i / sample_rate
+            # 处理第 i 个采样点
+```
+
+### 说明
+
+- 时间戳是**数据流的起始时间**（Unix 时间戳，秒），不是每个采样点都有时间戳
+- 第一次调用 `read()` 或 `read_frame()` 时自动提取并保存时间戳
+- 通过 `get_stream_timestamp()` 获取时间戳值
+- 如果未开启 `timestamp_in_data`，`get_stream_timestamp()` 返回 `None`
+- 数据数组的 shape 不受影响，仍然是 `(n_samples, n_channels)`，只包含纯通道电压值
+- 驱动会自动过滤掉数据流中的所有时间戳值，用户无需关心硬件的时间戳插入行为
+
+### 算法使用示例
+
+参见 `example_algorithm_usage.py`，展示了如何在算法中同时使用通道数据和时间戳，包括：
+- 如何计算每个采样点的时间戳
+- 如何将数据和时间戳传递给算法函数
+- 实际的数据处理示例（RMS 计算）
+
+---
+
+## 预采集功能
+
+开启外触发模式时，可以设置 `pre_trigger_samples` 保留触发前的数据。
+
+```python
+config = DaqConfig(
+    trigger="RISING",           # 外触发模式
+    pre_trigger_samples=1024,   # 触发前保留 1024 个采样点
+    channels=[0, 1],
+)
+
+with DaqManager(config) as daq:
+    frame = daq.read_frame()
+    # frame 中包含触发前 1024 点 + 触发后的数据
+```
+
+**注意：** 预采集功能仅在外触发模式（`RISING`/`FALLING`/`BOTH`）下有效。
+
+---
+
+## RTC 时钟同步
+
+开启 `rtc_sync=True` 后，连接时自动将采集卡的 RTC 时钟同步到本机系统时间。
+
+```python
+config = DaqConfig(
+    rtc_sync=True,  # 连接时同步时钟
+    channels=[0, 1],
+)
+
+with DaqManager(config) as daq:
+    # 采集卡时钟已同步到本机时间
+    frame = daq.read_frame()
+```
+
+**用途：** 多台采集卡同步采集时，确保时间基准一致。
 
 ---
 

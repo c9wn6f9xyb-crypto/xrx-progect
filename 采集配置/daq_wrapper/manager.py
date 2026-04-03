@@ -93,6 +93,27 @@ class DaqManager:
         """返回设备基本信息（序列号、IP、固件版本等）"""
         return self._driver.get_device_info()
 
+    def get_stream_timestamp(self) -> float:
+        """
+        获取当前数据流的起始时间戳（Unix 时间戳，秒）。
+
+        仅在 config.timestamp_in_data=True 时有效。
+        时间戳在第一次调用 read() 或 read_frame() 时自动读取并保存。
+
+        Returns:
+            float: 时间戳值（如果开启了 timestamp_in_data 且已读取过数据）
+            None: 如果未开启时间戳功能或尚未读取数据
+
+        Example:
+            config = DaqConfig(timestamp_in_data=True, ...)
+            with DaqManager(config) as daq:
+                frame = daq.read_frame()
+                timestamp = daq.get_stream_timestamp()
+                if timestamp:
+                    print(f"数据采集起始时间: {timestamp}")
+        """
+        return self._driver.get_stream_timestamp()
+
     # ── 预留 DI/DO 接口 ───────────────────────────────────────────────────────────
 
     def read_di(self) -> dict:
